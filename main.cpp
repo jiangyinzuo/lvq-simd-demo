@@ -1,29 +1,4 @@
-// lvq_b1_templated.cpp
-// LVQ build + search（scalar / plain-SIMD / turbo32-SIMD）
-// - 模板化距离 DistMetric（L2/IP）与码长 B1（4/8），编译期静态分派，零运行时分支
-// - Turbo32：B1=4 -> 32D/16B（low/high nibble）；B1=8 -> 32D/32B（逐字节）
-// - 64B 对齐 stride + prefetch（可开关）；AVX2 宽度切换（__m128 / __m256）；NEON 支持
-//
-// 编译：
-//   x86 128-bit：g++ -O3 -mavx2 -mfma -std=c++17 lvq_b1_templated.cpp -o lvq_demo
-//   x86 256-bit：g++ -O3 -mavx2 -mfma -std=c++17 -DLVQ_AVX2_WIDE=1 lvq_b1_templated.cpp -o lvq_demo
-//   ARM NEON ： g++ -O3 -march=armv8-a+simd -std=c++17 lvq_b1_templated.cpp -o lvq_demo
-//
-// 运行示例：
-//   ./lvq_demo --metric=l2 --B1=4 --n=200000 --d=128 --k=10 --access=seq --queries=200
-//   ./lvq_demo --metric=ip --B1=8 --n=200000 --d=128 --k=10 --access=graph --queries=200
-
-#include <algorithm>
-#include <cassert>
 #include <chrono>
-#include <cstdlib>
-#include <cstring>
-#include <iomanip>
-#include <iostream>
-#include <numeric>
-#include <string>
-#include <vector>
-
 #include "defines.h"
 #include "make_data.h"
 #include "lvq_index.h"
@@ -31,7 +6,6 @@
 #include "lvq_search.h"
 
 // ============================ 参数 & 计时 ============================
-
 struct Args {
   DistMetric metric = DistMetric::L2; // enum class
   std::size_t n = 100000;
@@ -41,6 +15,7 @@ struct Args {
   std::string access = "seq"; // "seq" / "graph"
   int queries = 100;
   int seed = 42;
+  int mb = 1;       // 新增：micro-batch size（1 表示关闭）
 };
 
 static Args parse_args(int argc, char** argv){
@@ -62,11 +37,13 @@ static Args parse_args(int argc, char** argv){
     else if (s.rfind("--access=",0)==0) a.access=eat("--access=");
     else if (s.rfind("--queries=",0)==0) a.queries=std::stoi(eat("--queries="));
     else if (s.rfind("--seed=",0)==0) a.seed=std::stoi(eat("--seed="));
+    else if (s.rfind("--mb=",0)==0) a.mb=std::stoi(eat("--mb="));
   }
   if (a.B1!=4 && a.B1!=8){
     std::cerr<<"[Warn] B1 must be 4 or 8; fallback to 4.\n";
     a.B1=4;
   }
+  if (a.mb<1) a.mb=1;
   return a;
 }
 
@@ -93,7 +70,8 @@ int main(int argc, char** argv){
 #else
             <<" avx2="<<0
 #endif
-            <<" prefetch="<<(LVQ_PREFETCH?1:0)<<" pdist="<<LVQ_PDIST<<"\n";
+            <<" prefetch="<<(LVQ_PREFETCH?1:0)<<" pdist="<<LVQ_PDIST
+            <<" mb="<<args.mb<<"\n";
 
   if ((args.d % 32) != 0) {
     std::cerr << "[Warning] d is not multiple of 32; turbo32 assumes multiples of 32.\n";
@@ -137,6 +115,47 @@ int main(int argc, char** argv){
     run_mode("plain");
     run_mode("turbo");
 
+    // micro-batch（仅当 mb>1 时启用）
+    if (args.mb>1){
+      auto run_mode_mb = [&](const std::string& mode){
+        t.tic();
+        for (int qi=0; qi<args.queries; ++qi) {
+          const float* q = &Q[qi * idx.d];
+#if LVQ_USE_AVX2
+          // 运行时到编译期的轻量派发（支持 MB=2/4/8；其它值回退到 1）
+          if (args.access=="seq"){
+            if (args.mb==2){
+              (void)search_seq_mb<M,B1,2>(idx, q, args.k, mode);
+            } else if (args.mb==4){
+              (void)search_seq_mb<M,B1,4>(idx, q, args.k, mode);
+            } else if (args.mb==8){
+              (void)search_seq_mb<M,B1,8>(idx, q, args.k, mode);
+            } else {
+              (void)search_seq_mb<M,B1,2>(idx, q, args.k, mode); // 默认用 2，避免模板爆炸
+            }
+          } else {
+            if (args.mb==2){
+              (void)search_graph_ids_mb<M,B1,2>(idx, q, args.k, id_list, mode);
+            } else if (args.mb==4){
+              (void)search_graph_ids_mb<M,B1,4>(idx, q, args.k, id_list, mode);
+            } else if (args.mb==8){
+              (void)search_graph_ids_mb<M,B1,8>(idx, q, args.k, id_list, mode);
+            } else {
+              (void)search_graph_ids_mb<M,B1,2>(idx, q, args.k, id_list, mode);
+            }
+          }
+#else
+          // 非 AVX2 平台回退到单向量
+          if (args.access=="seq") (void)search_seq<M,B1>(idx, q, args.k, mode=="plainmb"?"plain":"turbo");
+          else                    (void)search_graph_ids<M,B1>(idx, q, args.k, id_list, mode=="plainmb"?"plain":"turbo");
+#endif
+        }
+        std::cout << "Search ("<<mode<<", "<<args.access<<", mb="<<args.mb<<") time: " << t.toc_ms() << " ms\n";
+      };
+      run_mode_mb("plainmb");
+      run_mode_mb("turbomb");
+    }
+
     std::size_t mem_plain = idx.plain.storage.bytes + idx.plain.l.size()*sizeof(float) + idx.plain.delta.size()*sizeof(float);
     std::size_t mem_turbo = idx.turbo.storage.bytes + idx.turbo.l.size()*sizeof(float) + idx.turbo.delta.size()*sizeof(float);
     std::cout << "Mem (plain): " << (mem_plain/1e6) << " MB, Mem (turbo): " << (mem_turbo/1e6) << " MB\n";
@@ -146,7 +165,6 @@ int main(int argc, char** argv){
               << " - Stage-2 LVQ: 残差码 (B2)，delta2=delta/(1<<B2)；在 SIMD 核中增加第2项累加。\n";
   };
 
-  // 运行时到编译期实例的派发（仅两层 if，不产生热路径分支）
   if (args.metric==DistMetric::IP) {
     if (args.B1==8) run_all(std::integral_constant<DistMetric,DistMetric::IP>{},
                             std::integral_constant<int,8>{});
