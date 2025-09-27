@@ -1,3 +1,5 @@
+Locally-Adaptive Quantization for Streaming Vector Search
+
 ```bash
 # Linux/x86-64 + AVX2
 # -funroll-loops可以有性能提升
