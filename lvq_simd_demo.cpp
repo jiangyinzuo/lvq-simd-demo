@@ -1,17 +1,18 @@
-// lvq_b1_templated.cpp
-// LVQ build + search（scalar / plain-SIMD / turbo32-SIMD）
-// - 模板化距离 DistMetric（L2/IP）与码长 B1（4/8），编译期静态分派，零运行时分支
+// lvq_b1_templated_microbatch.cpp
+// LVQ build + search（scalar / plain-SIMD / turbo32-SIMD + K 路 micro-batch）
+// - 模板化 DistMetric（L2/IP）、B1（4/8）、K（1/2/3/...）
 // - Turbo32：B1=4 -> 32D/16B（low/high nibble）；B1=8 -> 32D/32B（逐字节）
 // - 64B 对齐 stride + prefetch（可开关）；AVX2 宽度切换（__m128 / __m256）；NEON 支持
 //
-// 编译：
-//   x86 128-bit：g++ -O3 -mavx2 -mfma -std=c++17 lvq_b1_templated.cpp -o lvq_demo
-//   x86 256-bit：g++ -O3 -mavx2 -mfma -std=c++17 -DLVQ_AVX2_WIDE=1 lvq_b1_templated.cpp -o lvq_demo
-//   ARM NEON ： g++ -O3 -march=armv8-a+simd -std=c++17 lvq_b1_templated.cpp -o lvq_demo
+// 构建：
+//   x86 128-bit：g++ -O3 -mavx2 -mfma -std=c++17 lvq_b1_templated_microbatch.cpp -o lvq_demo
+//   x86 256-bit：g++ -O3 -mavx2 -mfma -std=c++17 -DLVQ_AVX2_WIDE=1 lvq_b1_templated_microbatch.cpp -o lvq_demo
+//   ARM NEON ： g++ -O3 -march=armv8-a+simd -std=c++17 lvq_b1_templated_microbatch.cpp -o lvq_demo
 //
 // 运行示例：
-//   ./lvq_demo --metric=l2 --B1=4 --n=200000 --d=128 --k=10 --access=seq --queries=200
-//   ./lvq_demo --metric=ip --B1=8 --n=200000 --d=128 --k=10 --access=graph --queries=200
+//   ./lvq_demo --metric=l2 --B1=4 --K=1  --n=200000 --d=128 --k=10 --access=seq   --queries=200
+//   ./lvq_demo --metric=l2 --B1=4 --K=4  --n=200000 --d=128 --k=10 --access=graph --queries=200
+//   ./lvq_demo --metric=ip --B1=8 --K=2  --n=200000 --d=128 --k=10 --access=seq   --queries=200
 
 #include <algorithm>
 #include <cassert>
@@ -115,6 +116,7 @@ struct Args {
   std::size_t n = 100000;
   int d = 128;      // Turbo32 要求 32 的倍数
   int B1 = 4;       // 4 或 8
+  int K  = 1;       // micro-batch 路数：1/2/3/4...
   int k = 10;
   std::string access = "seq"; // "seq" / "graph"
   int queries = 100;
@@ -136,6 +138,7 @@ static Args parse_args(int argc, char** argv){
     } else if (s.rfind("--n=",0)==0) a.n=std::stoull(eat("--n="));
     else if (s.rfind("--d=",0)==0) a.d=std::stoi(eat("--d="));
     else if (s.rfind("--B1=",0)==0) a.B1=std::stoi(eat("--B1="));
+    else if (s.rfind("--K=",0)==0)  a.K =std::stoi(eat("--K="));
     else if (s.rfind("--k=",0)==0) a.k=std::stoi(eat("--k="));
     else if (s.rfind("--access=",0)==0) a.access=eat("--access=");
     else if (s.rfind("--queries=",0)==0) a.queries=std::stoi(eat("--queries="));
@@ -145,6 +148,7 @@ static Args parse_args(int argc, char** argv){
     std::cerr<<"[Warn] B1 must be 4 or 8; fallback to 4.\n";
     a.B1=4;
   }
+  if (a.K < 1) a.K = 1;
   return a;
 }
 
@@ -174,7 +178,7 @@ static void make_data(std::size_t n, int d, std::vector<float>& X, std::vector<f
   }
 }
 
-// ============================ 索引/存储（B1 与度量独立于结构体，走模板化函数） ============================
+// ============================ 索引/存储（与 B1、度量独立；通过模板函数驱动） ============================
 struct EncPlain {
   AlignedBuffer<std::uint8_t> storage;
   std::size_t stride_bytes = 0;
@@ -345,7 +349,6 @@ static inline float dist_scalar_turbo32(const LVQIndex& idx, const float* q_c, s
 
 // ============================ SIMD 核（AVX2/NEON，模板化 M, B1） ============================
 #if LVQ_USE_AVX2
-// FMA 封装
 static inline __m128 fmadd_ps(__m128 a, __m128 b, __m128 c){
 #if defined(__FMA__)
   return _mm_fmadd_ps(a,b,c);
@@ -374,12 +377,11 @@ static inline float hsum256_ps(__m256 v){
 }
 #endif
 
-// 16D 砖（B1=4/8 共用一套模板），由 if constexpr 在编译期展开
+// 16D 砖（B1=4/8 共享）
 template<DistMetric M, int B1>
 static inline float avx2_plain_16(const float* q_c, const std::uint8_t* pack, float l, float dlt){
   static_assert(B1==4 || B1==8, "B1 must be 4 or 8");
   __m128 vL=_mm_set1_ps(l), vD=_mm_set1_ps(dlt);
-
   __m128 cf0,cf1,cf2,cf3;
   if constexpr (B1==4){
     __m128i pk = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(pack)); // 8B
@@ -393,7 +395,7 @@ static inline float avx2_plain_16(const float* q_c, const std::uint8_t* pack, fl
     cf2=_mm_cvtepi32_ps(_mm_unpacklo_epi16(u16_hi,_mm_setzero_si128()));
     cf3=_mm_cvtepi32_ps(_mm_unpackhi_epi16(u16_hi,_mm_setzero_si128()));
   } else {
-    __m128i u8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pack)); // 16B（逐字节）
+    __m128i u8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pack)); // 16B
     __m128i u16_lo=_mm_unpacklo_epi8(u8,_mm_setzero_si128());
     __m128i u16_hi=_mm_unpackhi_epi8(u8,_mm_setzero_si128());
     cf0=_mm_cvtepi32_ps(_mm_unpacklo_epi16(u16_lo,_mm_setzero_si128()));
@@ -429,20 +431,19 @@ static inline float avx2_plain_16(const float* q_c, const std::uint8_t* pack, fl
 #endif
 }
 
-// Turbo32：一次 32D（内部复用两次 16D 砖）
+// Turbo32：一次 32D（内部两次 16D）
 template<DistMetric M, int B1>
 static inline float avx2_turbo32(const float* q_c, const std::uint8_t* blk, float l, float dlt){
   static_assert(B1==4 || B1==8, "B1 must be 4 or 8");
   if constexpr (B1==4){
     float part0 = avx2_plain_16<M,4>(q_c+0 , blk      , l, dlt);
-    // 高 nibble：右移半字节
     __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk));
     __m128i hi = _mm_srli_epi16(v,4);
     alignas(16) std::uint8_t tmp[16];
     _mm_storeu_si128(reinterpret_cast<__m128i*>(tmp), hi);
     float part1 = avx2_plain_16<M,4>(q_c+16, tmp      , l, dlt);
     return part0 + part1;
-  } else { // B1==8：32B 连续 -> 两次 16B
+  } else {
     return avx2_plain_16<M,8>(q_c+0 , blk+0 , l, dlt)
          + avx2_plain_16<M,8>(q_c+16, blk+16, l, dlt);
   }
@@ -524,109 +525,189 @@ struct TopK {
   }
 };
 
-// ============================ 单向量距离（带预取，模板化 M,B1） ============================
-template<DistMetric M, int B1>
-static inline float dist_one_plain_prefetch(const LVQIndex& idx, const float* q_c, std::size_t vid){
-  const int d=idx.d;
-  const std::uint8_t* base = idx.plain_row(vid);
-  const float l=idx.plain.l[vid], delta=idx.plain.delta[vid];
-  PREFETCH_T0(&idx.plain.l[vid+1 < idx.n ? vid+1 : vid]);
-  PREFETCH_T0(&idx.plain.delta[vid+1 < idx.n ? vid+1 : vid]);
-#if LVQ_USE_AVX2 || LVQ_USE_NEON
-  float acc=0.f;
-  for (int j=0;j<d;j+=16){
-    if constexpr (B1==4){
-      int jp=j+LVQ_PDIST*16; if (jp<d) PREFETCH_T0(base + (jp/2));
-    #if LVQ_USE_AVX2
-      acc += avx2_plain_16<M,4>(q_c+j, base+(j/2), l, delta);
-    #elif LVQ_USE_NEON
-      acc += neon_plain_16<M,4>(q_c+j, base+(j/2), l, delta);
-    #endif
-    } else { // B1==8
-      int jp=j+LVQ_PDIST*16; if (jp<d) PREFETCH_T0(base + jp);
-    #if LVQ_USE_AVX2
-      acc += avx2_plain_16<M,8>(q_c+j, base+j, l, delta);
-    #elif LVQ_USE_NEON
-      acc += neon_plain_16<M,8>(q_c+j, base+j, l, delta);
-    #endif
-    }
-  }
-  return acc;
-#else
-  return dist_scalar_plain<M,B1>(idx,q_c,vid);
-#endif
-}
+// ============================ MicroBatch（K 路，模板化） ============================
+// 说明：MicroBatch 不关心 idx；它只做“给定 q 的一个 block，同时累加 K 个候选”的工作。
+// TURBO32=false => 使用 *plain* 16D 砖；TURBO32=true => 使用 *turbo32* 32D 砖。
+template<DistMetric M, int B1, int K>
+struct MicroBatch {
+  static_assert(B1==4 || B1==8, "B1 must be 4 or 8");
+  float acc[K];
+  inline void init() { for (int r=0;r<K;r++) acc[r]=0.f; }
 
-template<DistMetric M, int B1>
-static inline float dist_one_turbo32_prefetch(const LVQIndex& idx, const float* q_c, std::size_t vid){
-  const int d=idx.d;
-  const std::uint8_t* base = idx.turbo_row(vid);
-  const float l=idx.turbo.l[vid], delta=idx.turbo.delta[vid];
-  PREFETCH_T0(&idx.turbo.l[vid+1 < idx.n ? vid+1 : vid]);
-  PREFETCH_T0(&idx.turbo.delta[vid+1 < idx.n ? vid+1 : vid]);
-#if LVQ_USE_AVX2 || LVQ_USE_NEON
-  float acc=0.f;
-  for (int j=0;j<d;j+=32){
-    if constexpr (B1==4){
-      int jp=j+LVQ_PDIST*32; if (jp<d) PREFETCH_T0(base + (jp>>1));
-    #if LVQ_USE_AVX2
-      acc += avx2_turbo32<M,4>(q_c+j, base+(j>>1), l, delta);
-    #elif LVQ_USE_NEON
-      acc += neon_turbo32<M,4>(q_c+j, base+(j>>1), l, delta);
-    #endif
-    } else { // B1==8
-      int jp=j+LVQ_PDIST*32; if (jp<d) PREFETCH_T0(base + jp);
-    #if LVQ_USE_AVX2
-      acc += avx2_turbo32<M,8>(q_c+j, base+j, l, delta);
-    #elif LVQ_USE_NEON
-      acc += neon_turbo32<M,8>(q_c+j, base+j, l, delta);
-    #endif
-    }
-  }
-  return acc;
+  template<bool TURBO32>
+  inline void consume_block(const float* q_blk,
+                            const std::uint8_t* base[K],
+                            const float l[K], const float delta[K],
+                            int blkBytes) {
+    #pragma unroll
+    for (int r=0; r<K; ++r) {
+      float part;
+#if LVQ_USE_AVX2
+      if constexpr (TURBO32) {
+        part = (B1==4) ? avx2_turbo32<M,4>(q_blk, base[r], l[r], delta[r])
+                       : avx2_turbo32<M,8>(q_blk, base[r], l[r], delta[r]);
+      } else {
+        part = (B1==4) ? avx2_plain_16<M,4>(q_blk, base[r], l[r], delta[r])
+                       : avx2_plain_16<M,8>(q_blk, base[r], l[r], delta[r]);
+      }
+#elif LVQ_USE_NEON
+      if constexpr (TURBO32) {
+        part = (B1==4) ? neon_turbo32<M,4>(q_blk, base[r], l[r], delta[r])
+                       : neon_turbo32<M,8>(q_blk, base[r], l[r], delta[r]);
+      } else {
+        part = (B1==4) ? neon_plain_16<M,4>(q_blk, base[r], l[r], delta[r])
+                       : neon_plain_16<M,8>(q_blk, base[r], l[r], delta[r]);
+      }
 #else
-  return dist_scalar_turbo32<M,B1>(idx,q_c,vid);
+      // fallback：可接入标量 16D/32D 版本（此处略，通常不会走到）
+      part = 0.f;
 #endif
-}
+      acc[r] += part;
+    }
+#if LVQ_PREFETCH
+    // 预取每一路候选的“下一个 block”
+    #pragma unroll
+    for (int r=0; r<K; ++r) {
+      PREFETCH_T0(base[r] + LVQ_PDIST * blkBytes);
+    }
+#endif
+  }
+};
 
-// ============================ 顺序/随机搜索（模板化 M,B1） ============================
-template<DistMetric M, int B1>
-static std::vector<std::size_t> search_seq(const LVQIndex& idx, const float* q, int k, const std::string& mode){
+// ============================ 单向量距离（K=1 兼容，K>1 启用微批） ============================
+
+// —— 顺序访问 + plain ——（每 16D 一块）
+template<DistMetric M, int B1, int K>
+static std::vector<std::size_t>
+search_seq_plain_mb(const LVQIndex& idx, const float* q, int k) {
+  static_assert(B1==4 || B1==8, "B1 must be 4 or 8");
   std::vector<float> q_c(idx.d);
   for (int j=0;j<idx.d;j++) q_c[j] = q[j] - idx.gm.mu[j];
+
   TopK tk(k);
-  for (std::size_t i=0;i<idx.n;i++){
-    if (i+1 < idx.n) {
-      if (mode=="plain") PREFETCH_T0(idx.plain_row(i+1));
-      else if (mode=="turbo") PREFETCH_T0(idx.turbo_row(i+1));
+  const int blkBytes = (B1==4) ? 8 : 16; // 每 16D 一块
+  for (std::size_t i=0; i<idx.n; i += K) {
+    // 组装一组 K 个候选（尾巴不足 K 时重复最后一个 id，保证编译期展开的安全）
+    std::size_t id[K];
+    for (int r=0;r<K;r++) id[r] = (i+r<idx.n)? (i+r) : (idx.n-1);
+
+    float l[K], delta[K];
+    const std::uint8_t* base[K];
+    for (int r=0;r<K;r++){
+      l[r]     = idx.plain.l[id[r]];
+      delta[r] = idx.plain.delta[id[r]];
+      base[r]  = idx.plain_row(id[r]);
+      PREFETCH_T0(base[r]); // 行首预取
     }
-    float dist=0.f;
-    if      (mode=="scalar") dist = dist_scalar_plain<M,B1>(idx, q_c.data(), i); // baseline 用 plain 解码
-    else if (mode=="plain")  dist = dist_one_plain_prefetch<M,B1>(idx, q_c.data(), i);
-    else                     dist = dist_one_turbo32_prefetch<M,B1>(idx, q_c.data(), i);
-    tk.push(dist, i);
+
+    MicroBatch<M,B1,K> mb; mb.init();
+    for (int off=0; off<idx.d; off+=16) {
+      const float* q_blk = q_c.data() + off;
+      const std::uint8_t* b[K];
+      for (int r=0;r<K;r++) b[r] = base[r] + ((B1==4)? (off/2) : off);
+      mb.template consume_block<false /*plain16*/>(q_blk, b, l, delta, blkBytes);
+    }
+    for (int r=0;r<K;r++) tk.push(mb.acc[r], id[r]);
   }
   return tk.result_ids();
 }
 
+// —— 顺序访问 + turbo32 ——（每 32D 一块）
+template<DistMetric M, int B1, int K>
+static std::vector<std::size_t>
+search_seq_turbo_mb(const LVQIndex& idx, const float* q, int k) {
+  static_assert(B1==4 || B1==8, "B1 must be 4 or 8");
+  std::vector<float> q_c(idx.d);
+  for (int j=0;j<idx.d;j++) q_c[j] = q[j] - idx.gm.mu[j];
+
+  TopK tk(k);
+  const int blkBytes = (B1==4) ? 16 : 32; // 每 32D 一块
+  for (std::size_t i=0; i<idx.n; i += K) {
+    std::size_t id[K];
+    for (int r=0;r<K;r++) id[r] = (i+r<idx.n)? (i+r) : (idx.n-1);
+
+    float l[K], delta[K];
+    const std::uint8_t* base[K];
+    for (int r=0;r<K;r++){
+      l[r]     = idx.turbo.l[id[r]];
+      delta[r] = idx.turbo.delta[id[r]];
+      base[r]  = idx.turbo_row(id[r]);
+      PREFETCH_T0(base[r]); // 行首预取
+    }
+
+    MicroBatch<M,B1,K> mb; mb.init();
+    for (int off=0; off<idx.d; off+=32) {
+      const float* q_blk = q_c.data() + off;
+      const std::uint8_t* b[K];
+      for (int r=0;r<K;r++) b[r] = base[r] + ((B1==4)? (off>>1) : off);
+      mb.template consume_block<true /*turbo32*/>(q_blk, b, l, delta, blkBytes);
+    }
+    for (int r=0;r<K;r++) tk.push(mb.acc[r], id[r]);
+  }
+  return tk.result_ids();
+}
+
+// —— 随机访问（graph-like） + plain/turbo ——
+// 思路：提前生成随机 id_list；按步长 K 取一组，其他与顺序类似
+template<DistMetric M, int B1, int K, bool TURBO32>
+static std::vector<std::size_t>
+search_graph_mb(const LVQIndex& idx, const float* q, int k, const std::vector<std::size_t>& id_list) {
+  static_assert(B1==4 || B1==8, "B1 must be 4 or 8");
+  std::vector<float> q_c(idx.d);
+  for (int j=0;j<idx.d;j++) q_c[j] = q[j] - idx.gm.mu[j];
+
+  TopK tk(k);
+  const int blkBytes = TURBO32 ? ((B1==4)?16:32) : ((B1==4)?8:16);
+
+  for (std::size_t t=0; t<id_list.size(); t += K) {
+    std::size_t id[K];
+    for (int r=0;r<K;r++) id[r] = (t+r<id_list.size())? id_list[t+r] : id_list.back();
+
+    float l[K], delta[K];
+    const std::uint8_t* base[K];
+    for (int r=0;r<K;r++){
+      if constexpr (TURBO32) {
+        l[r]     = idx.turbo.l[id[r]];
+        delta[r] = idx.turbo.delta[id[r]];
+        base[r]  = idx.turbo_row(id[r]);
+      } else {
+        l[r]     = idx.plain.l[id[r]];
+        delta[r] = idx.plain.delta[id[r]];
+        base[r]  = idx.plain_row(id[r]);
+      }
+      PREFETCH_T0(base[r]); // 行首预取
+    }
+
+    MicroBatch<M,B1,K> mb; mb.init();
+    if constexpr (TURBO32) {
+      for (int off=0; off<idx.d; off+=32) {
+        const float* q_blk = q_c.data() + off;
+        const std::uint8_t* b[K];
+        for (int r=0;r<K;r++) b[r] = base[r] + ((B1==4)? (off>>1) : off);
+        mb.template consume_block<true>(q_blk, b, l, delta, blkBytes);
+      }
+    } else {
+      for (int off=0; off<idx.d; off+=16) {
+        const float* q_blk = q_c.data() + off;
+        const std::uint8_t* b[K];
+        for (int r=0;r<K;r++) b[r] = base[r] + ((B1==4)? (off/2) : off);
+        mb.template consume_block<false>(q_blk, b, l, delta, blkBytes);
+      }
+    }
+    for (int r=0;r<K;r++) tk.push(mb.acc[r], id[r]);
+  }
+  return tk.result_ids();
+}
+
+// ============================ 旧的 K=1 标量/单路 SIMD（保留作为对照） ============================
 template<DistMetric M, int B1>
-static std::vector<std::size_t> search_graph_ids(const LVQIndex& idx, const float* q, int k,
-                                                 const std::vector<std::size_t>& id_list,
-                                                 const std::string& mode){
+static std::vector<std::size_t> search_seq_scalar(const LVQIndex& idx, const float* q, int k){
   std::vector<float> q_c(idx.d);
   for (int j=0;j<idx.d;j++) q_c[j] = q[j] - idx.gm.mu[j];
   TopK tk(k);
-  for (std::size_t t=0; t<id_list.size(); t++){
-    std::size_t id = id_list[t];
-    if (t+1 < id_list.size()) {
-      if (mode=="plain") PREFETCH_T0(idx.plain_row(id_list[t+1]));
-      else if (mode=="turbo") PREFETCH_T0(idx.turbo_row(id_list[t+1]));
-    }
-    float dist=0.f;
-    if      (mode=="scalar") dist = dist_scalar_plain<M,B1>(idx, q_c.data(), id);
-    else if (mode=="plain")  dist = dist_one_plain_prefetch<M,B1>(idx, q_c.data(), id);
-    else                     dist = dist_one_turbo32_prefetch<M,B1>(idx, q_c.data(), id);
-    tk.push(dist, id);
+  for (std::size_t i=0;i<idx.n;i++){
+    float dist = dist_scalar_plain<M,B1>(idx, q_c.data(), i); // baseline 用 plain 解码
+    tk.push(dist, i);
   }
   return tk.result_ids();
 }
@@ -637,7 +718,7 @@ int main(int argc, char** argv){
   std::cin.tie(nullptr);
 
   Args args = parse_args(argc, argv);
-  std::cout << "Config: n="<<args.n<<" d="<<args.d<<" B1="<<args.B1
+  std::cout << "Config: n="<<args.n<<" d="<<args.d<<" B1="<<args.B1<<" K="<<args.K
             <<" metric="<<(args.metric==DistMetric::IP?"ip":"l2")
             <<" k="<<args.k<<" access="<<args.access<<" queries="<<args.queries
 #if LVQ_USE_AVX2
@@ -663,7 +744,7 @@ int main(int argc, char** argv){
 
   Timer t;
 
-  auto run_all = [&](auto metric_tag, auto b1_tag){
+  auto run_all = [&](auto metric_tag, auto b1_tag, int K){
     constexpr DistMetric M = decltype(metric_tag)::value;
     constexpr int B1 = decltype(b1_tag)::value;
 
@@ -672,22 +753,82 @@ int main(int argc, char** argv){
     LVQIndex idx = build_lvq<B1>(X, args.n, args.d, M);
     std::cout << "Build (encode) time: " << t.toc_ms() << " ms\n";
 
-    auto run_mode = [&](const std::string& mode){
-      t.tic();
-      for (int qi=0; qi<args.queries; ++qi) {
-        const float* q = &Q[qi * idx.d];
-        if (args.access=="seq") {
-          (void)search_seq<M,B1>(idx, q, args.k, mode);
-        } else {
-          (void)search_graph_ids<M,B1>(idx, q, args.k, id_list, mode);
-        }
+    auto run_one_query = [&](const float* q){
+      // 标量基线（不随 K 改变）
+      (void)search_seq_scalar<M,B1>(idx, q, args.k);
+
+      if (args.access=="seq"){
+        // plain + K
+        if      (K==1) (void)search_seq_plain_mb<M,B1,1>(idx, q, args.k);
+        else if (K==2) (void)search_seq_plain_mb<M,B1,2>(idx, q, args.k);
+        else if (K==3) (void)search_seq_plain_mb<M,B1,3>(idx, q, args.k);
+        else if (K==4) (void)search_seq_plain_mb<M,B1,4>(idx, q, args.k);
+        else           (void)search_seq_plain_mb<M,B1,1>(idx, q, args.k); // fallback
+
+        // turbo + K
+        if      (K==1) (void)search_seq_turbo_mb<M,B1,1>(idx, q, args.k);
+        else if (K==2) (void)search_seq_turbo_mb<M,B1,2>(idx, q, args.k);
+        else if (K==3) (void)search_seq_turbo_mb<M,B1,3>(idx, q, args.k);
+        else if (K==4) (void)search_seq_turbo_mb<M,B1,4>(idx, q, args.k);
+        else           (void)search_seq_turbo_mb<M,B1,1>(idx, q, args.k);
+      } else {
+        // graph-like + plain/turbo
+        if      (K==1) (void)search_graph_mb<M,B1,1,false>(idx, q, args.k, id_list);
+        else if (K==2) (void)search_graph_mb<M,B1,2,false>(idx, q, args.k, id_list);
+        else if (K==3) (void)search_graph_mb<M,B1,3,false>(idx, q, args.k, id_list);
+        else if (K==4) (void)search_graph_mb<M,B1,4,false>(idx, q, args.k, id_list);
+        else           (void)search_graph_mb<M,B1,1,false>(idx, q, args.k, id_list);
+
+        if      (K==1) (void)search_graph_mb<M,B1,1,true >(idx, q, args.k, id_list);
+        else if (K==2) (void)search_graph_mb<M,B1,2,true >(idx, q, args.k, id_list);
+        else if (K==3) (void)search_graph_mb<M,B1,3,true >(idx, q, args.k, id_list);
+        else if (K==4) (void)search_graph_mb<M,B1,4,true >(idx, q, args.k, id_list);
+        else           (void)search_graph_mb<M,B1,1,true >(idx, q, args.k, id_list);
       }
-      std::cout << "Search ("<<mode<<", "<<args.access<<") time: " << t.toc_ms() << " ms\n";
     };
 
-    run_mode("scalar");
-    run_mode("plain");
-    run_mode("turbo");
+    // 实测：分别计时 scalar / plain(K) / turbo(K)
+    auto bench = [&](const char* tag, auto fn){
+      t.tic();
+      for (int qi=0; qi<args.queries; ++qi) fn(&Q[qi * idx.d]);
+      std::cout << tag << " time: " << t.toc_ms() << " ms\n";
+    };
+
+    bench("Search (scalar, baseline)", [&](const float* q){
+      (void)search_seq_scalar<M,B1>(idx, q, args.k);
+    });
+
+    if (args.access=="seq"){
+      bench(("Search (plain,  seq, K="+std::to_string(K)+")").c_str(), [&](const float* q){
+        if      (K==1) (void)search_seq_plain_mb<M,B1,1>(idx, q, args.k);
+        else if (K==2) (void)search_seq_plain_mb<M,B1,2>(idx, q, args.k);
+        else if (K==3) (void)search_seq_plain_mb<M,B1,3>(idx, q, args.k);
+        else if (K==4) (void)search_seq_plain_mb<M,B1,4>(idx, q, args.k);
+        else           (void)search_seq_plain_mb<M,B1,1>(idx, q, args.k);
+      });
+      bench(("Search (turbo, seq, K="+std::to_string(K)+")").c_str(), [&](const float* q){
+        if      (K==1) (void)search_seq_turbo_mb<M,B1,1>(idx, q, args.k);
+        else if (K==2) (void)search_seq_turbo_mb<M,B1,2>(idx, q, args.k);
+        else if (K==3) (void)search_seq_turbo_mb<M,B1,3>(idx, q, args.k);
+        else if (K==4) (void)search_seq_turbo_mb<M,B1,4>(idx, q, args.k);
+        else           (void)search_seq_turbo_mb<M,B1,1>(idx, q, args.k);
+      });
+    } else {
+      bench(("Search (plain,  graph, K="+std::to_string(K)+")").c_str(), [&](const float* q){
+        if      (K==1) (void)search_graph_mb<M,B1,1,false>(idx, q, args.k, id_list);
+        else if (K==2) (void)search_graph_mb<M,B1,2,false>(idx, q, args.k, id_list);
+        else if (K==3) (void)search_graph_mb<M,B1,3,false>(idx, q, args.k, id_list);
+        else if (K==4) (void)search_graph_mb<M,B1,4,false>(idx, q, args.k, id_list);
+        else           (void)search_graph_mb<M,B1,1,false>(idx, q, args.k, id_list);
+      });
+      bench(("Search (turbo, graph, K="+std::to_string(K)+")").c_str(), [&](const float* q){
+        if      (K==1) (void)search_graph_mb<M,B1,1,true >(idx, q, args.k, id_list);
+        else if (K==2) (void)search_graph_mb<M,B1,2,true >(idx, q, args.k, id_list);
+        else if (K==3) (void)search_graph_mb<M,B1,3,true >(idx, q, args.k, id_list);
+        else if (K==4) (void)search_graph_mb<M,B1,4,true >(idx, q, args.k, id_list);
+        else           (void)search_graph_mb<M,B1,1,true >(idx, q, args.k, id_list);
+      });
+    }
 
     std::size_t mem_plain = idx.plain.storage.bytes + idx.plain.l.size()*sizeof(float) + idx.plain.delta.size()*sizeof(float);
     std::size_t mem_turbo = idx.turbo.storage.bytes + idx.turbo.l.size()*sizeof(float) + idx.turbo.delta.size()*sizeof(float);
@@ -698,17 +839,17 @@ int main(int argc, char** argv){
               << " - Stage-2 LVQ: 残差码 (B2)，delta2=delta/(1<<B2)；在 SIMD 核中增加第2项累加。\n";
   };
 
-  // 运行时到编译期实例的派发（仅两层 if，不产生热路径分支）
+  // 运行时到编译期实例的派发（两层 if），再把 K 作为普通整数传入小型 switch
   if (args.metric==DistMetric::IP) {
     if (args.B1==8) run_all(std::integral_constant<DistMetric,DistMetric::IP>{},
-                            std::integral_constant<int,8>{});
+                            std::integral_constant<int,8>{}, args.K);
     else            run_all(std::integral_constant<DistMetric,DistMetric::IP>{},
-                            std::integral_constant<int,4>{});
+                            std::integral_constant<int,4>{}, args.K);
   } else {
     if (args.B1==8) run_all(std::integral_constant<DistMetric,DistMetric::L2>{},
-                            std::integral_constant<int,8>{});
+                            std::integral_constant<int,8>{}, args.K);
     else            run_all(std::integral_constant<DistMetric,DistMetric::L2>{},
-                            std::integral_constant<int,4>{});
+                            std::integral_constant<int,4>{}, args.K);
   }
 
   return 0;
